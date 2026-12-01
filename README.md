@@ -174,3 +174,7 @@ bash testtime/scripts/demo.sh 7871 7872          # gradio UI on port 7871
 - [Wan2.2](https://github.com/Wan-Video/Wan2.2), [SAM 2](https://github.com/facebookresearch/sam2),
   [Depth Anything 3](https://github.com/ByteDance-Seed/Depth-Anything-3), [MuJoCo](https://mujoco.org), [pymunk](https://www.pymunk.org).
 - Benchmarks: ComPhy, DynSuperCLEVR, PhysBench, Physion++.
+
+## Acknowledgements
+
+This work was supported by Institute of Information & communications Technology Planning & Evaluation (IITP) grant funded by the Korea government(MSIT) (No.RS-2021-II211381, Development of Causal AI through Video Understanding and Reinforcement Learning, and Its Applications to Real Environments).
