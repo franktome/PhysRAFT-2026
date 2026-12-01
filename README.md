@@ -29,7 +29,7 @@ Colour drift of the objects is slightly higher after fine-tuning (ΔE 9.1 → 11
 
 Outputs of the interactive demo (`testtime/scripts/demo.sh`) on uploaded videos. The model sees the first 5 frames.
 
-| Origin | Baseline (PhysRVG) | Ours (`engine_s60`) |
+| Origin | Baseline (PhysRVG) | Ours (PhysRAFT) |
 | :---: | :---: | :---: |
 | <img src="assets/demo/ex1_origin.gif" width="270"> | <img src="assets/demo/ex1_simulator.gif" width="270"><br> | <img src="assets/demo/ex1_baseline.gif" width="270"> |
 | <img src="assets/demo/ex2_origin.gif" width="270"> | <img src="assets/demo/ex2_guided.gif" width="270"> | <img src="assets/demo/ex2_baseline.gif" width="270"> |
