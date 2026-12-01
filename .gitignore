@@ -1,0 +1,20 @@
+# downloaded / generated
+models/
+third_party/PhysRVG/
+finetune/data/
+finetune/eval/
+finetune/sweep/
+finetune/ckpt/
+finetune/logs/
+testtime/data
+testtime/pool/
+testtime/da3/
+testtime/results/
+testtime/viz/
+testtime/logs/
+testtime/.app_auth
+__pycache__/
+*.pyc
+*.safetensors
+*.mp4
+*.npz

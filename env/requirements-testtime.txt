@@ -1,0 +1,7 @@
+# Extra packages for the test-time method (testtime/). Install on top of requirements.txt.
+pymunk==7.3.1          # 2D physics engine (side-view scenes)
+mujoco==3.17.0         # 3D physics engine (floor-plane scenes)
+gradio                 # only for the interactive demo UI (testtime/src/demo_app.py)
+# Depth-Anything-3 (floor-plane scenes need its depth + camera estimate):
+#   pip install git+https://github.com/ByteDance-Seed/Depth-Anything-3.git
+#   then set DA3_CKPT to a local checkpoint directory or a Hugging Face model id (we used DA3-LARGE-1.1)

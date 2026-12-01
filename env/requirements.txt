@@ -1,0 +1,18 @@
+# Python 3.10. Install torch first (CUDA 12.4 build used in our runs):
+#   pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
+accelerate==1.0.1
+diffusers==0.35.1
+transformers==4.56.2
+peft==0.17.0
+safetensors==0.8.0
+tokenizers==0.22.0
+sentencepiece==0.2.0
+ftfy==6.3.0
+einops==0.8.0
+numpy==1.26.3
+scipy==1.13.0
+pillow==10.2.0
+opencv-python==4.10.0.84
+imageio==2.36.0
+imageio-ffmpeg==0.5.1
+huggingface_hub

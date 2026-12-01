@@ -1,0 +1,674 @@
+diff --git a/fastvideo/models/wan_v2v/pipeline_wan_v2v.py b/fastvideo/models/wan_v2v/pipeline_wan_v2v.py
+index 4355b25..37c46a4 100644
+--- a/fastvideo/models/wan_v2v/pipeline_wan_v2v.py
++++ b/fastvideo/models/wan_v2v/pipeline_wan_v2v.py
+@@ -1106,5 +1106,10 @@ class WanImageToVideoPipeline(DiffusionPipeline, WanLoraLoaderMixin):
+ 
+         pred = noise_pred[:,:,2:,:,:].float()
+         gt = training_target[:,:,2:,:,:].float()
+-        loss = torch.nn.functional.mse_loss(pred, gt)
++        lw = getattr(self, '_sft_loss_weight', None)   # v2: object-mask weight on future latents, shape (1,1,T-2,h,w); None = official MSE
++        if lw is None:
++            loss = torch.nn.functional.mse_loss(pred, gt)
++        else:
++            lw = lw.to(pred.device, pred.dtype)
++            loss = ((pred - gt) ** 2 * lw).mean() / lw.mean()   # same scale as MSE when lw is constant
+         return loss
+diff --git a/fastvideo/reward/reward.py b/fastvideo/reward/reward.py
+index a23443a..e13b0df 100644
+--- a/fastvideo/reward/reward.py
++++ b/fastvideo/reward/reward.py
+@@ -1,3 +1,4 @@
++import os
+ import torch
+ import numpy as np
+ import imageio
+@@ -541,3 +542,296 @@ def calculate_iou_trajoffset(gt_video_path:str,
+     
+     return loss_tensor,loss_tensor,reward,reward
+ 
++
++
++# =====================================================================================================================
++# Additions for SFT / RAFT / GRPO fine-tuning (the original functions above are kept unchanged)
++# =====================================================================================================================
++MISSING_PENALTY_PX = 200.0     # same constant as the (unreachable) official penalty branch
++VEL_STRIDE = 2                 # frames between centroid samples for the displacement vector
++VEL_SMOOTH = 3                 # centered moving-average window on centroids before differencing
++COND_FRAMES = 5                # frames 0..4 are observed input; 5..48 are the evaluated future
++
++def collision_weights(n, collision_idx, enabled=True):
++    """Fixed version of the official weighting: +2 at the collision frame and +1 at each ADJACENT frame
++    (the official code adds all increments to the same index)."""
++    w = [1.0] * n
++    if enabled and collision_idx is not None:
++        for idx in collision_idx:
++            idx = int(idx)
++            if 0 <= idx < n: w[idx] += 2
++            if 0 <= idx - 1 < n: w[idx - 1] += 1
++            if 0 <= idx + 1 < n: w[idx + 1] += 1
++    return w
++
++def position_loss_corrected(gt_traj, sample_traj, collision_idx, collision_loss_weight=True):
++    """Mean weighted centroid L2 error (px) over future frames where the GT object is visible.
++    - GT missing (left the frame / occluded in GT): frame excluded (not an error).
++    - GT visible but sample missing: MISSING_PENALTY_PX * weight (cannot be avoided by making the object vanish).
++    - denominator: sum of weights of GT-visible future frames (fixed per scene, independent of the sample).
++    - static frames are included (stopping must be supervised)."""
++    n = min(len(gt_traj), len(sample_traj)); w = collision_weights(n, collision_idx, collision_loss_weight)
++    num, den, n_missing, n_valid = 0.0, 0.0, 0, 0
++    for t in range(COND_FRAMES, n):
++        g, s = gt_traj[t], sample_traj[t]
++        if g[0] == -1 and g[1] == -1: continue
++        n_valid += 1
++        if s[0] == -1 and s[1] == -1: num += MISSING_PENALTY_PX * w[t]; n_missing += 1
++        else: num += math.hypot(s[0] - g[0], s[1] - g[1]) * w[t]
++        den += w[t]
++    if den == 0: return MISSING_PENALTY_PX, dict(n_valid=0, n_missing=0)
++    return num / den, dict(n_valid=n_valid, n_missing=n_missing)
++
++def _smooth(traj):
++    """Centered moving average over detected frames only; undetected frames stay None (never replaced by 0 velocity)."""
++    n = len(traj); out = [None] * n; h = VEL_SMOOTH // 2
++    for t in range(n):
++        if traj[t][0] == -1 and traj[t][1] == -1: continue
++        pts = [traj[k] for k in range(max(0, t - h), min(n, t + h + 1)) if not (traj[k][0] == -1 and traj[k][1] == -1)]
++        out[t] = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
++    return out
++
++def velocity_error(gt_traj, sample_traj, fps):
++    """Mean L2 difference (px/s) between GT and sample 2D displacement vectors over the same stride/dt, same image coordinates.
++    Uses future frames t >= COND_FRAMES (t-stride may reach into the observed frames). Pairs with any missing endpoint are skipped."""
++    n = min(len(gt_traj), len(sample_traj)); g, s = _smooth(gt_traj[:n]), _smooth(sample_traj[:n]); dt = VEL_STRIDE / float(fps)
++    errs = []
++    for t in range(max(COND_FRAMES, VEL_STRIDE), n):
++        a, b, c, d = g[t], g[t - VEL_STRIDE], s[t], s[t - VEL_STRIDE]
++        if a is None or b is None or c is None or d is None: continue
++        vg = ((a[0] - b[0]) / dt, (a[1] - b[1]) / dt); vs = ((c[0] - d[0]) / dt, (c[1] - d[1]) / dt)
++        errs.append(math.hypot(vs[0] - vg[0], vs[1] - vg[1]))
++    return (sum(errs) / len(errs)) if errs else None, len(errs)
++
++@torch.no_grad()
++def reward_position_v2(gt_video_path, sample_videos_path, modules_config, device, width=832, height=480, is_rank=False,
++                       mask_file_suffix="_mask", collision_loss_weight=True, ignore_static=False, **kw):
++    """R = -(L_pos_corrected + lambda * E_vel).  Returns (pos_loss, vel_err, reward, reward).
++    The first return value (corrected position loss, without the velocity term) is what MDcycle's SFT trigger sees."""
++    lam = float(modules_config.get("vel_lambda", 0.0)); fps = float(modules_config.get("fps", 30.0)); log_path = modules_config.get("component_log")
++    model, processor = modules_config["model"], modules_config["processor"]
++    gt1 = get_trajectory_from_mask(gt_video_path.replace(".mp4", f"{mask_file_suffix}_1.mp4"))
++    gt2 = get_trajectory_from_mask(gt_video_path.replace(".mp4", f"{mask_file_suffix}_2.mp4"))
++    col1 = detect_collisions(np.array(gt1))[1] if collision_loss_weight else None
++    col2 = detect_collisions(np.array(gt2))[1] if collision_loss_weight else None
++    pos_all, vel_all, comps = [], [], []
++    for path in sample_videos_path:
++        o1, o2 = path.replace(".mp4", f"{mask_file_suffix}_1.mp4"), path.replace(".mp4", f"{mask_file_suffix}_2.mp4")
++        export_mask_from_mp4(model, processor, path, gt1[0], o1, device)     # same object IDs: SAM2 is prompted with the GT frame-0 centroid
++        export_mask_from_mp4(model, processor, path, gt2[0], o2, device)
++        s1, s2 = get_trajectory_from_mask(o1), get_trajectory_from_mask(o2)
++        p1, i1 = position_loss_corrected(gt1, s1, col1, collision_loss_weight); p2, i2 = position_loss_corrected(gt2, s2, col2, collision_loss_weight)
++        v1, n1 = velocity_error(gt1, s1, fps); v2, n2 = velocity_error(gt2, s2, fps)
++        vs = [v for v in (v1, v2) if v is not None]; vel = sum(vs) / len(vs) if vs else 0.0   # no valid pairs: velocity term contributes 0 (position term already carries the missing penalty)
++        pos = 0.5 * p1 + 0.5 * p2
++        pos_all.append(pos); vel_all.append(vel)
++        comps.append(dict(sample=os.path.basename(path), pos=pos, vel=vel, lam_vel=lam * vel, miss1=i1['n_missing'], miss2=i2['n_missing'], valid1=i1['n_valid'], valid2=i2['n_valid'], vel_pairs=n1 + n2))
++    pos_t = torch.tensor(pos_all, device=device, dtype=torch.float32); vel_t = torch.tensor(vel_all, device=device, dtype=torch.float32)
++    reward = -(pos_t + lam * vel_t)
++    if log_path:
++        import json as _json
++        with open(log_path, "a") as f: f.write(_json.dumps(dict(gt=gt_video_path, lam=lam, comps=comps)) + "\n")
++    return pos_t, vel_t, reward, reward
++
++
++# ===================== v2-run additions: early-frame weighting + GT-referenced overlap (pass-through) penalty =====================
++EARLY_BETA = 1.0      # weight 1+beta at frame 5 decaying linearly to 1 at frame 25
++EARLY_SPAN = 20
++OV_TOL = 0.1          # generated overlap may exceed GT overlap by this much without penalty
++
++def _early_w(t): return 1.0 + EARLY_BETA * max(0.0, 1.0 - (t - COND_FRAMES) / float(EARLY_SPAN))
++
++def position_loss_v3(gt_traj, sample_traj, collision_idx, collision_loss_weight=True):
++    n = min(len(gt_traj), len(sample_traj)); w = collision_weights(n, collision_idx, collision_loss_weight)
++    num = den = 0.0
++    for t in range(COND_FRAMES, n):
++        g, s = gt_traj[t], sample_traj[t]
++        if g[0] == -1 and g[1] == -1: continue
++        ww = w[t] * _early_w(t)
++        num += (MISSING_PENALTY_PX if (s[0] == -1 and s[1] == -1) else math.hypot(s[0] - g[0], s[1] - g[1])) * ww; den += ww
++    return num / den if den else MISSING_PENALTY_PX
++
++def _masks(path): return [np.asarray(f)[..., 0] > 127 for f in imageio.get_reader(path)]
++def _ovr(a, b):
++    m = min(a.sum(), b.sum()); return (a & b).sum() / m if m > 0 else None
++
++AREA_CLIP = math.log(4.0)
++def area_error(gm, sm):
++    """GT-referenced mask-area error: mean over future frames where both GT and sample masks exist of |log(A_sample/A_gt)| (clipped at log 4).
++    A merged blob (~2x area) or a shrinking/vanishing object is penalised; perspective size changes present in GT are not."""
++    errs = []
++    for t in range(COND_FRAMES, min(len(gm), len(sm))):
++        a, b = sm[t].sum(), gm[t].sum()
++        if a < 10 or b < 10: continue
++        errs.append(min(AREA_CLIP, abs(math.log(a / b))))
++    return (sum(errs) / len(errs)) if errs else 0.0
++
++def overlap_error(gm1, gm2, sm1, sm2):
++    """Mean over future frames (both objects visible in GT and sample) of max(0, overlap_sample - overlap_GT - OV_TOL).
++    overlap = |m1 & m2| / min(|m1|,|m2|). Legitimate occlusions present in GT are not penalised."""
++    errs = []
++    for t in range(COND_FRAMES, min(len(gm1), len(sm1), len(gm2), len(sm2))):
++        og, os_ = _ovr(gm1[t], gm2[t]), _ovr(sm1[t], sm2[t])
++        if og is None or os_ is None: continue
++        errs.append(max(0.0, os_ - og - OV_TOL))
++    return (sum(errs) / len(errs)) if errs else 0.0
++
++@torch.no_grad()
++def reward_position_v3(gt_video_path, sample_videos_path, modules_config, device, is_rank=False, mask_file_suffix="_mask", collision_loss_weight=True, ignore_static=False, **kw):
++    """R = -(L_pos_v3 + lambda*E_vel + mu*E_overlap + nu*E_area). Returns (L_pos_corrected [v2 definition, used by the MDcycle trigger], E_vel, R, R)."""
++    nu = float(modules_config.get("area_nu", 0.0))
++    lam = float(modules_config.get("vel_lambda", 0.0)); mu = float(modules_config.get("ov_mu", 0.0)); fps = float(modules_config.get("fps", 30.0)); log_path = modules_config.get("component_log")
++    model, processor = modules_config["model"], modules_config["processor"]
++    g1p, g2p = gt_video_path.replace(".mp4", f"{mask_file_suffix}_1.mp4"), gt_video_path.replace(".mp4", f"{mask_file_suffix}_2.mp4")
++    gt1, gt2 = get_trajectory_from_mask(g1p), get_trajectory_from_mask(g2p); GM1, GM2 = _masks(g1p), _masks(g2p)
++    col1 = detect_collisions(np.array(gt1))[1] if collision_loss_weight else None; col2 = detect_collisions(np.array(gt2))[1] if collision_loss_weight else None
++    P, V, O, L, comps = [], [], [], [], []
++    for path in sample_videos_path:
++        o1, o2 = path.replace(".mp4", f"{mask_file_suffix}_1.mp4"), path.replace(".mp4", f"{mask_file_suffix}_2.mp4")
++        export_mask_from_mp4(model, processor, path, gt1[0], o1, device); export_mask_from_mp4(model, processor, path, gt2[0], o2, device)
++        s1, s2 = get_trajectory_from_mask(o1), get_trajectory_from_mask(o2); SM1, SM2 = _masks(o1), _masks(o2)
++        pv2 = 0.5 * position_loss_corrected(gt1, s1, col1, collision_loss_weight)[0] + 0.5 * position_loss_corrected(gt2, s2, col2, collision_loss_weight)[0]
++        pv3 = 0.5 * position_loss_v3(gt1, s1, col1, collision_loss_weight) + 0.5 * position_loss_v3(gt2, s2, col2, collision_loss_weight)
++        v1, _ = velocity_error(gt1, s1, fps); v2, _ = velocity_error(gt2, s2, fps); vs = [v for v in (v1, v2) if v is not None]; vel = sum(vs) / len(vs) if vs else 0.0
++        ov = overlap_error(GM1, GM2, SM1, SM2); ar = 0.5 * area_error(GM1, SM1) + 0.5 * area_error(GM2, SM2)
++        P.append(pv2); V.append(vel); O.append(ov); L.append(pv3 + lam * vel + mu * ov + nu * ar)
++        comps.append(dict(sample=os.path.basename(path), pos_v2=pv2, pos_v3=pv3, vel=vel, ov=ov, area=ar, total=L[-1]))
++    if log_path:
++        import json as _json
++        with open(log_path, "a") as f: f.write(_json.dumps(dict(gt=gt_video_path, lam=lam, mu=mu, comps=comps)) + "\n")
++    pos_t = torch.tensor(P, device=device, dtype=torch.float32); vel_t = torch.tensor(V, device=device, dtype=torch.float32)
++    reward = -torch.tensor(L, device=device, dtype=torch.float32)
++    return pos_t, vel_t, reward, reward
++
++# ---- v4: shape-preservation reward (2026-11-13). Rewards keeping each object's shape/size like GT; trajectory only as a weak tie-breaker.
++def shape_error(gm, sm):
++    """Mean over future frames (GT object visible) of 1 - IoU(sample mask, GT mask) after aligning centroids.
++    Measures deformation/shrinking/melting independent of position error; a missing sample object costs 1."""
++    errs = []
++    for t in range(COND_FRAMES, min(len(gm), len(sm))):
++        g, s = gm[t], sm[t]
++        if g.sum() < 10: continue
++        if s.sum() < 10: errs.append(1.0); continue
++        gy, gx = np.argwhere(g).mean(0); sy, sx = np.argwhere(s).mean(0)
++        s2 = np.roll(s, (int(round(gy - sy)), int(round(gx - sx))), axis=(0, 1))
++        errs.append(1.0 - (g & s2).sum() / max(1, (g | s2).sum()))
++    return (sum(errs) / len(errs)) if errs else 0.0
++
++@torch.no_grad()
++def reward_shape_v4(gt_video_path, sample_videos_path, modules_config, device, is_rank=False, mask_file_suffix="_mask", collision_loss_weight=True, ignore_static=False, **kw):
++    """R = -(E_shape + nu*E_area + mu*E_overlap + pos_w*L_pos_v3). Returns (L_pos_corrected, E_vel, R, R) like v3."""
++    nu = float(modules_config.get("area_nu", 0.5)); mu = float(modules_config.get("ov_mu", 1.0)); pw = float(modules_config.get("pos_w", 0.002))
++    fps = float(modules_config.get("fps", 30.0)); log_path = modules_config.get("component_log")
++    model, processor = modules_config["model"], modules_config["processor"]
++    g1p, g2p = gt_video_path.replace(".mp4", f"{mask_file_suffix}_1.mp4"), gt_video_path.replace(".mp4", f"{mask_file_suffix}_2.mp4")
++    gt1, gt2 = get_trajectory_from_mask(g1p), get_trajectory_from_mask(g2p); GM1, GM2 = _masks(g1p), _masks(g2p)
++    col1 = detect_collisions(np.array(gt1))[1] if collision_loss_weight else None; col2 = detect_collisions(np.array(gt2))[1] if collision_loss_weight else None
++    P, V, L, comps = [], [], [], []
++    for path in sample_videos_path:
++        o1, o2 = path.replace(".mp4", f"{mask_file_suffix}_1.mp4"), path.replace(".mp4", f"{mask_file_suffix}_2.mp4")
++        export_mask_from_mp4(model, processor, path, gt1[0], o1, device); export_mask_from_mp4(model, processor, path, gt2[0], o2, device)
++        s1, s2 = get_trajectory_from_mask(o1), get_trajectory_from_mask(o2); SM1, SM2 = _masks(o1), _masks(o2)
++        pv2 = 0.5 * position_loss_corrected(gt1, s1, col1, collision_loss_weight)[0] + 0.5 * position_loss_corrected(gt2, s2, col2, collision_loss_weight)[0]
++        pv3 = 0.5 * position_loss_v3(gt1, s1, col1, collision_loss_weight) + 0.5 * position_loss_v3(gt2, s2, col2, collision_loss_weight)
++        v1, _ = velocity_error(gt1, s1, fps); v2, _ = velocity_error(gt2, s2, fps); vs = [v for v in (v1, v2) if v is not None]; vel = sum(vs) / len(vs) if vs else 0.0
++        sh = 0.5 * shape_error(GM1, SM1) + 0.5 * shape_error(GM2, SM2)
++        ov = overlap_error(GM1, GM2, SM1, SM2); ar = 0.5 * area_error(GM1, SM1) + 0.5 * area_error(GM2, SM2)
++        P.append(pv2); V.append(vel); L.append(sh + nu * ar + mu * ov + pw * pv3)
++        comps.append(dict(sample=os.path.basename(path), shape=sh, area=ar, ov=ov, pos_v3=pv3, vel=vel, total=L[-1]))
++    if log_path:
++        import json as _json
++        with open(log_path, "a") as f: f.write(_json.dumps(dict(gt=gt_video_path, v=4, comps=comps)) + "\n")
++    reward = -torch.tensor(L, device=device, dtype=torch.float32)
++    return torch.tensor(P, device=device, dtype=torch.float32), torch.tensor(V, device=device, dtype=torch.float32), reward, reward
++
++# ---- v5 (2026-11-13): v4 + explicit penalties for splitting and sudden (frame-to-frame) shape/size changes beyond what GT shows.
++from scipy import ndimage as _ndi
++def _ncomp(m):
++    if m.sum() < 10: return 0
++    lab, n = _ndi.label(m)
++    if n <= 1: return n
++    sz = np.bincount(lab.ravel())[1:]; return int((sz >= max(20, 0.05 * sz.max())).sum())
++def _al_iou(a, b):
++    if a.sum() < 10 or b.sum() < 10: return None
++    ay, ax = np.argwhere(a).mean(0); by, bx = np.argwhere(b).mean(0)
++    b2 = np.roll(b, (int(round(ay - by)), int(round(ax - bx))), axis=(0, 1)); return (a & b2).sum() / max(1, (a | b2).sum())
++def split_error(gm, sm):
++    """Mean over future frames of min(1, #significant components(gen) - #components(GT)) when positive: object breaking into pieces."""
++    e = [min(1.0, max(0, _ncomp(sm[t]) - max(1, _ncomp(gm[t])))) for t in range(COND_FRAMES, min(len(gm), len(sm))) if gm[t].sum() >= 10]
++    return (sum(e) / len(e)) if e else 0.0
++def jump_error(gm, sm):
++    """Sudden change: mean over future frames of excess frame-to-frame shape change (1-aligned IoU) and size change (|dlog area|) of the
++    generated object beyond the GT's own change at the same frame (tolerances 0.05 / 0.1). Popping in/out costs 1."""
++    e = []
++    for t in range(COND_FRAMES, min(len(gm), len(sm))):
++        if gm[t].sum() < 10 or gm[t - 1].sum() < 10: continue
++        a0, a1 = sm[t - 1].sum(), sm[t].sum()
++        if (a0 < 10) != (a1 < 10): e.append(1.0); continue
++        if a0 < 10: continue
++        ig, isg = _al_iou(gm[t], gm[t - 1]), _al_iou(sm[t], sm[t - 1])
++        ds = max(0.0, (1 - isg) - (1 - ig) - 0.05)
++        da = max(0.0, abs(math.log(a1 / a0)) - abs(math.log(gm[t].sum() / gm[t - 1].sum())) - 0.1)
++        e.append(min(1.0, ds + da))
++    return (0.5 * sum(e) / len(e) + 0.5 * max(e)) if e else 0.0   # mean + worst frame, so one sudden pop is not averaged away
++
++@torch.no_grad()
++def reward_shape_v5(gt_video_path, sample_videos_path, modules_config, device, is_rank=False, mask_file_suffix="_mask", collision_loss_weight=True, ignore_static=False, **kw):
++    """R = -(E_shape + nu*E_area + mu*E_overlap + 1.0*E_split + 1.0*E_jump + pos_w*L_pos_v3)."""
++    nu = float(modules_config.get("area_nu", 0.5)); mu = float(modules_config.get("ov_mu", 2.0)); pw = float(modules_config.get("pos_w", 0.002))
++    fps = float(modules_config.get("fps", 30.0)); log_path = modules_config.get("component_log")
++    model, processor = modules_config["model"], modules_config["processor"]
++    g1p, g2p = gt_video_path.replace(".mp4", f"{mask_file_suffix}_1.mp4"), gt_video_path.replace(".mp4", f"{mask_file_suffix}_2.mp4")
++    gt1, gt2 = get_trajectory_from_mask(g1p), get_trajectory_from_mask(g2p); GM1, GM2 = _masks(g1p), _masks(g2p)
++    col1 = detect_collisions(np.array(gt1))[1] if collision_loss_weight else None; col2 = detect_collisions(np.array(gt2))[1] if collision_loss_weight else None
++    P, V, L, comps = [], [], [], []
++    for path in sample_videos_path:
++        o1, o2 = path.replace(".mp4", f"{mask_file_suffix}_1.mp4"), path.replace(".mp4", f"{mask_file_suffix}_2.mp4")
++        export_mask_from_mp4(model, processor, path, gt1[0], o1, device); export_mask_from_mp4(model, processor, path, gt2[0], o2, device)
++        s1, s2 = get_trajectory_from_mask(o1), get_trajectory_from_mask(o2); SM1, SM2 = _masks(o1), _masks(o2)
++        pv2 = 0.5 * position_loss_corrected(gt1, s1, col1, collision_loss_weight)[0] + 0.5 * position_loss_corrected(gt2, s2, col2, collision_loss_weight)[0]
++        pv3 = 0.5 * position_loss_v3(gt1, s1, col1, collision_loss_weight) + 0.5 * position_loss_v3(gt2, s2, col2, collision_loss_weight)
++        v1, _ = velocity_error(gt1, s1, fps); v2, _ = velocity_error(gt2, s2, fps); vs = [v for v in (v1, v2) if v is not None]; vel = sum(vs) / len(vs) if vs else 0.0
++        sh = 0.5 * shape_error(GM1, SM1) + 0.5 * shape_error(GM2, SM2); ar = 0.5 * area_error(GM1, SM1) + 0.5 * area_error(GM2, SM2)
++        ov = overlap_error(GM1, GM2, SM1, SM2); sp = 0.5 * split_error(GM1, SM1) + 0.5 * split_error(GM2, SM2); jp = 0.5 * jump_error(GM1, SM1) + 0.5 * jump_error(GM2, SM2)
++        P.append(pv2); V.append(vel); L.append(sh + nu * ar + mu * ov + 1.0 * sp + 1.0 * jp + pw * pv3)
++        comps.append(dict(sample=os.path.basename(path), shape=sh, area=ar, ov=ov, split=sp, jump=jp, pos_v3=pv3, vel=vel, total=L[-1]))
++    if log_path:
++        import json as _json
++        with open(log_path, "a") as f: f.write(_json.dumps(dict(gt=gt_video_path, v=5, comps=comps)) + "\n")
++    reward = -torch.tensor(L, device=device, dtype=torch.float32)
++    return torch.tensor(P, device=device, dtype=torch.float32), torch.tensor(V, device=device, dtype=torch.float32), reward, reward
++
++# ---- v6 (2026-11-13 16:35 KST): multi-term physics reward for the final GRPO stage (paper metrics + object integrity).
++@torch.no_grad()
++def reward_multi_v6(gt_video_path, sample_videos_path, modules_config, device, is_rank=False, mask_file_suffix="_mask", collision_loss_weight=True, ignore_static=False, **kw):
++    """R = -( L_pos_v3/100            trajectory (both objects, collision-weighted, missing=200px)
++             + 0.2*E_vel/100          velocity consistency
++             + 0.5*(1 - IoU_mean)     mask IoU over future frames (missing=0)  [official IoU proxy]
++             + 0.5*E_shape + 0.25*E_area + 2*E_overlap + 0.5*E_split + 0.5*E_jump )   object integrity (deform/merge/split/sudden change)"""
++    fps = float(modules_config.get("fps", 30.0)); log_path = modules_config.get("component_log")
++    model, processor = modules_config["model"], modules_config["processor"]
++    g1p, g2p = gt_video_path.replace(".mp4", f"{mask_file_suffix}_1.mp4"), gt_video_path.replace(".mp4", f"{mask_file_suffix}_2.mp4")
++    gt1, gt2 = get_trajectory_from_mask(g1p), get_trajectory_from_mask(g2p); GM1, GM2 = _masks(g1p), _masks(g2p)
++    col1 = detect_collisions(np.array(gt1))[1] if collision_loss_weight else None; col2 = detect_collisions(np.array(gt2))[1] if collision_loss_weight else None
++    def miou(gm, sm):
++        v = [((gm[t] & sm[t]).sum() / max(1, (gm[t] | sm[t]).sum())) for t in range(COND_FRAMES, min(len(gm), len(sm))) if gm[t].sum() >= 10]
++        return float(np.mean(v)) if v else 0.0
++    P, V, L, comps = [], [], [], []
++    for path in sample_videos_path:
++        o1, o2 = path.replace(".mp4", f"{mask_file_suffix}_1.mp4"), path.replace(".mp4", f"{mask_file_suffix}_2.mp4")
++        export_mask_from_mp4(model, processor, path, gt1[0], o1, device); export_mask_from_mp4(model, processor, path, gt2[0], o2, device)
++        s1, s2 = get_trajectory_from_mask(o1), get_trajectory_from_mask(o2); SM1, SM2 = _masks(o1), _masks(o2)
++        pv2 = 0.5 * position_loss_corrected(gt1, s1, col1, collision_loss_weight)[0] + 0.5 * position_loss_corrected(gt2, s2, col2, collision_loss_weight)[0]
++        pv3 = 0.5 * position_loss_v3(gt1, s1, col1, collision_loss_weight) + 0.5 * position_loss_v3(gt2, s2, col2, collision_loss_weight)
++        v1, _ = velocity_error(gt1, s1, fps); v2, _ = velocity_error(gt2, s2, fps); vs = [v for v in (v1, v2) if v is not None]; vel = sum(vs) / len(vs) if vs else 0.0
++        iou = 0.5 * miou(GM1, SM1) + 0.5 * miou(GM2, SM2)
++        sh = 0.5 * shape_error(GM1, SM1) + 0.5 * shape_error(GM2, SM2); ar = 0.5 * area_error(GM1, SM1) + 0.5 * area_error(GM2, SM2)
++        ov = overlap_error(GM1, GM2, SM1, SM2); sp = 0.5 * split_error(GM1, SM1) + 0.5 * split_error(GM2, SM2); jp = 0.5 * jump_error(GM1, SM1) + 0.5 * jump_error(GM2, SM2)
++        tot = pv3 / 100 + 0.2 * vel / 100 + 0.5 * (1 - iou) + 0.5 * sh + 0.25 * ar + 2 * ov + 0.5 * sp + 0.5 * jp
++        P.append(pv2); V.append(vel); L.append(tot)
++        comps.append(dict(sample=os.path.basename(path), pos_v3=pv3, vel=vel, iou=iou, shape=sh, area=ar, ov=ov, split=sp, jump=jp, total=tot))
++    if log_path:
++        import json as _json
++        with open(log_path, "a") as f: f.write(_json.dumps(dict(gt=gt_video_path, v=6, comps=comps)) + "\n")
++    reward = -torch.tensor(L, device=device, dtype=torch.float32)
++    return torch.tensor(P, device=device, dtype=torch.float32), torch.tensor(V, device=device, dtype=torch.float32), reward, reward
+diff --git a/fastvideo/train_wan_rl.py b/fastvideo/train_wan_rl.py
+index fe1ec0f..f6d1c8e 100644
+--- a/fastvideo/train_wan_rl.py
++++ b/fastvideo/train_wan_rl.py
+@@ -47,7 +47,8 @@ from fastvideo.utils.parallel_states import (
+     nccl_info,
+ )
+ from fastvideo.utils.utils import print_model,save_cfg
+-from fastvideo.reward.reward import reward_vjepa2,reward_pixel,reward_position,reward_position_v2v_metric
++from fastvideo.reward.reward import reward_vjepa2,reward_pixel,reward_position,reward_position_v2v_metric,reward_position_v2,reward_position_v3,reward_shape_v4,reward_shape_v5,reward_multi_v6
++import json, random
+ from fastvideo.sample.wanv2v_pipeline_with_logprob import wanv2v_train_onestep_with_logprob,wanv2v_sample_with_logprob_fast
+ from fastvideo.models.wan_v2v.pipeline_wan_v2v import WanImageToVideoPipeline
+ from fastvideo.models.wan_v2v.model_wan_v2v import WanTransformer3DModel
+@@ -55,6 +56,34 @@ from fastvideo.models.wan_v2v.model_wan_v2v import WanTransformer3DModel
+ from utils.utils import clear_dir
+ 
+ 
++class BalancedDatasetSampler(torch.utils.data.Sampler):
++    """Equal use of the datasets: global slot g = step*world_size + rank -> dataset (g mod K), scene = next item of that dataset's
++    seeded permutation (re-shuffled after each pass). With world_size == K every optimizer update sees one scene per dataset."""
++    def __init__(self, json_path, rank, world_size, max_steps, seed):
++        rows = [json.loads(l) for l in open(json_path)]
++        self.dsets = sorted(set(r["dataset"] for r in rows)); by = {d: [i for i, r in enumerate(rows) if r["dataset"] == d] for d in self.dsets}
++        rng = random.Random(seed); K = len(self.dsets); self.order = []
++        ptr = {d: 0 for d in self.dsets}; perm = {d: rng.sample(by[d], len(by[d])) for d in self.dsets}
++        for step in range(max_steps + 2):
++            for r in range(world_size):
++                g = step * world_size + r; d = self.dsets[g % K]
++                if ptr[d] >= len(perm[d]): perm[d] = rng.sample(by[d], len(by[d])); ptr[d] = 0
++                idx = perm[d][ptr[d]]; ptr[d] += 1
++                if r == rank: self.order.append(idx)
++    def __iter__(self): return iter(self.order)
++    def __len__(self): return len(self.order)
++
++def mask_latent_weight(m1, m2, alpha, tf, sf):
++    """Union of the two GT object masks (lists of 49 PIL frames) -> latent grid weight 1+alpha*mask for latent frames 2.. (future),
++    using max-pooling over each latent's temporal group (frame 0 alone, then groups of tf) and over sf x sf pixels."""
++    import numpy as _np
++    m = _np.stack([(_np.asarray(a.convert('L')) > 127) | (_np.asarray(b.convert('L')) > 127) for a, b in zip(m1, m2)]).astype(_np.float32)  # T,H,W
++    T = m.shape[0]; groups = [[0]] + [list(range(1 + tf * k, min(T, 1 + tf * (k + 1)))) for k in range((T - 1) // tf)]
++    lat = _np.stack([m[g].max(0) for g in groups])  # Tl,H,W
++    Tl, H, W = lat.shape; lat = lat[:, :H // sf * sf, :W // sf * sf].reshape(Tl, H // sf, sf, W // sf, sf).max(axis=(2, 4))
++    w = 1.0 + alpha * lat[2:]
++    return torch.from_numpy(w)[None, None]
++
+ def gather_tensor(tensor):
+     if not dist.is_initialized():
+         return tensor
+@@ -87,7 +116,9 @@ def sample_reference_model(
+ 
+     # main sample <== 1. sample [num_generations] videos for 1 prompt  2. save video 3.get rewards  
+ 
++    T_gen, T_rew = 0.0, 0.0
+     for i,(text,video,mask_1,mask_2) in enumerate(zip(texts,videos,mask1,mask2)):
++        torch.cuda.synchronize(); _t0 = time.time()
+         gt_path : str = None
+         samples_path : list[str] = []
+         prompt_embeds_i = None
+@@ -170,8 +201,10 @@ def sample_reference_model(
+             samples_path.append(save_path)
+             export_to_video(sample_video[0], save_path, fps=args.fps, macro_block_size=4)
+ 
++        torch.cuda.synchronize(); _t1 = time.time(); T_gen += _t1 - _t0
+         # reward 
+         main_print(f"----------->> waiting for reward!")
++        if getattr(args, 'path2fps', None) is not None: modules_config['fps'] = args.cur_fps
+         loss_ft,loss_fg,reward_ft,reward_fg =  reward_fn(gt_video_path = gt_path,
+                                                         sample_videos_path = samples_path,
+                                                         modules_config = modules_config,
+@@ -187,8 +220,15 @@ def sample_reference_model(
+             new_path = sample_path.split(".mp4")[0] + f"_loss{float_ft}_fg{float_fg}.mp4"
+             os.rename(old_path,new_path)
+ 
++        if os.environ.get('KEEP_ROLLOUTS'):   # calibration only: keep the rollouts of this step for inspection
++            import shutil as _sh
++            kd = os.path.join(os.path.dirname(args.video_cache_dir), 'rollouts', f"step{getattr(args, 'cur_step', 0)}_rank{rank}"); os.makedirs(kd, exist_ok=True)
++            for _f in os.listdir(args.video_cache_dir): _sh.copy(os.path.join(args.video_cache_dir, _f), kd)
+         all_loss.append(loss_ft)
+         all_rewards.append(reward_ft)
++        args.last_vel = loss_fg.detach().float().cpu().tolist()
++        torch.cuda.synchronize(); T_rew += time.time() - _t1
++    args.T_gen, args.T_rew = T_gen, T_rew
+ 
+ 
+     
+@@ -235,6 +275,8 @@ def train_one_step(
+ 
+     # data
+     data = next(loader)
++    args.cur_dataset = args.path2ds.get(data["path"][0]) if getattr(args, 'path2ds', None) else None
++    args.cur_paths = data["path"]; args.cur_fps = args.path2fps.get(data["path"][0], 30.0) if getattr(args, 'path2fps', None) else 30.0
+     texts = data["text"] # List[str]
+     videos = data["video"] # List[List[Image.Image]]
+     mask1 = data["mask1"]
+@@ -257,6 +299,7 @@ def train_one_step(
+                 modules_config = modules_config,
+                 device = device,) # dict)
+ 
++    torch.cuda.synchronize(); _t_train0 = time.time(); n_updates = 0; sft_flag = False
+     # record timesteps
+     batch_size = all_latents.shape[0]
+     timesteps = pipe.scheduler.timesteps[sde_idxs].to(all_latents.device)
+@@ -310,6 +353,7 @@ def train_one_step(
+ 
+ 
+ 
++    samples_rewards_all = samples["rewards"].detach().cpu().tolist(); samples_loss_all = samples["loss"].detach().cpu().tolist()
+     # calculate advantage
+     n = len(samples["rewards"]) // (args.num_generations) # 1 表示1个gpu本次有几个prompt
+     advantages = torch.zeros_like(samples["rewards"])
+@@ -320,6 +364,9 @@ def train_one_step(
+         group_rewards = samples["rewards"][start_idx:end_idx]
+         group_mean = group_rewards.mean()
+         group_std = group_rewards.std() + 1e-8
++        if getattr(args, 'adv_std_floor', 0.0) > 0:   # no amplification: small reward differences stay small advantages; noise-level groups skipped
++            if group_std.item() < args.adv_min_std: advantages[start_idx:end_idx] = 0.0; continue
++            group_std = torch.clamp(group_std, min=args.adv_std_floor)
+         advantages[start_idx:end_idx] = (group_rewards - group_mean) / group_std
+     
+     samples["advantages"] = advantages
+@@ -381,8 +428,9 @@ def train_one_step(
+         # SFT RL count
+         do_sft = False
+         do_rl = True
+-        if args.hybrid_train and samples["loss"].mean().item() > args.hybrid_train_threshold:
+-            do_sft = True
++        thr_ = args.ds_thr.get(args.cur_dataset, args.hybrid_train_threshold) if getattr(args, 'ds_thr', None) else args.hybrid_train_threshold
++        if args.hybrid_train and samples["loss"].mean().item() > thr_:
++            do_sft = True; sft_flag = True
+             sft_count +=1
+             rl_count +=1
+         else:
+@@ -395,6 +443,8 @@ def train_one_step(
+             timestep_id = torch.randint(0, 1000, (1,))
+             timestep = pipe.scheduler.timesteps[timestep_id].to(device=device)
+ 
++            if args.sft_mask_alpha > 0:   # v2: object-mask-weighted flow-matching loss on future latents
++                pipe._sft_loss_weight = mask_latent_weight(mask1[0], mask2[0], args.sft_mask_alpha, pipe.vae_scale_factor_temporal, pipe.vae_scale_factor_spatial)
+             loss = pipe.forward_loss(
+                             video = videos[0],
+                             timestep = timestep,
+@@ -460,7 +510,7 @@ def train_one_step(
+             grad_norm = transformer.clip_grad_norm_(max_grad_norm)
+             optimizer.step()
+             lr_scheduler.step()
+-            optimizer.zero_grad()
++            optimizer.zero_grad(); n_updates += 1
+ 
+         # print
+         if dist.get_rank()<=0:
+@@ -487,6 +537,9 @@ def train_one_step(
+             f.write(f"{step}\t{current_lr}\n")
+ 
+ 
++    torch.cuda.synchronize(); args.T_train = time.time() - _t_train0
++    assert n_updates == 1, f"expected exactly 1 optimizer update per train_one_step, got {n_updates}"
++    args.step_info = dict(rewards=samples_rewards_all, pos_loss=samples_loss_all, vel=getattr(args, 'last_vel', None), sft=bool(sft_flag), n_updates=n_updates, dataset=getattr(args, 'cur_dataset', None))
+     return None, grad_norm.item()
+ 
+ def main(args):
+@@ -545,16 +598,19 @@ def main(args):
+         model = Sam2VideoModel.from_pretrained(args.reward_model_path).to(device, dtype=torch.bfloat16)
+         processor = Sam2VideoProcessor.from_pretrained(args.reward_model_path)
+ 
+-        reward_fn = reward_position
++        reward_fn = reward_multi_v6 if args.reward_version == 6 else reward_shape_v5 if args.reward_version == 5 else reward_shape_v4 if args.reward_version == 4 else reward_position_v3 if args.reward_version == 3 else (reward_position_v2 if args.reward_version == 2 else reward_position)
+         modules_config = {"model":model,
+                           "processor":processor,
+-                          "mask_file_suffix":"_mask"}     
++                          "mask_file_suffix":"_mask",
++                          "vel_lambda": args.vel_lambda, "ov_mu": args.ov_mu, "area_nu": args.area_nu, "pos_w": args.pos_w,
++                          "component_log": os.path.join(log_dir, f"reward_components_rank{rank}.jsonl")}     
+ 
+     # model
+     vae = AutoencoderKLWan.from_pretrained(args.model_id, subfolder="vae", torch_dtype=torch.float32)
+     transformer = WanTransformer3DModel.from_pretrained(args.model_id,subfolder="transformer", torch_dtype=torch.float32)
+     pipe = WanImageToVideoPipeline.from_pretrained(args.model_id, transformer= transformer, vae=vae, torch_dtype=torch.float32)
+     pipe.vae.to(device)
++    if args.text_encoder_bf16: pipe.text_encoder.to(torch.bfloat16)
+     pipe.text_encoder.to(device)
+     print("==== text_encoder.device== ",pipe.text_encoder.device)
+ 
+@@ -576,8 +632,20 @@ def main(args):
+         pipe.transformer.load_state_dict(resume_pt)
+         main_print(f"--> Resume from {args.resume_from_checkpoint}")  
+     if args.use_lora and args.resume_from_lora_checkpoint:
+-        pipe.transformer = PeftModel.from_pretrained(pipe.transformer, args.resume_from_lora_checkpoint)
++        pipe.transformer = PeftModel.from_pretrained(pipe.transformer, args.resume_from_lora_checkpoint, is_trainable=True)   # official call lacks is_trainable -> frozen adapter
+         pipe.transformer.set_adapter("default")  
++        if rank <= 0:
++            from safetensors.torch import load_file as _lf
++            pub = _lf(os.path.join(args.resume_from_lora_checkpoint, "adapter_model.safetensors"))
++            cur = {k: v for k, v in pipe.transformer.named_parameters() if "lora_" in k}
++            matched, maxdiff = 0, 0.0
++            for k, v in pub.items():
++                kk = [c for c in cur if c.replace('.default', '').endswith(k.replace('base_model.model.', ''))]
++                if len(kk) == 1: matched += 1; maxdiff = max(maxdiff, (cur[kk[0]].detach().float().cpu() - v.float()).abs().max().item())
++            n_tr = sum(p.numel() for p in pipe.transformer.parameters() if p.requires_grad)
++            n_lora = sum(p.numel() for k, p in pipe.transformer.named_parameters() if "lora_" in k)
++            json.dump(dict(public_lora_tensors=len(pub), matched=matched, max_abs_diff_vs_public=maxdiff, trainable_params=n_tr, lora_params=n_lora,
++                           only_lora_trainable=all(("lora_" in k) == p.requires_grad for k, p in pipe.transformer.named_parameters())), open(os.path.join(log_dir, "lora_resume_check.json"), "w"), indent=1)
+         main_print(f"--> Resume LORA from {args.resume_from_lora_checkpoint}") 
+     elif args.use_lora:
+         pipe.transformer = get_peft_model(pipe.transformer, lora_config) 
+@@ -608,13 +676,16 @@ def main(args):
+     # optimizer
+     params_to_optimize = pipe.transformer.parameters()
+     params_to_optimize = list(filter(lambda p: p.requires_grad, params_to_optimize))
+-    optimizer = torch.optim.AdamW(
+-        params_to_optimize,
+-        lr=args.learning_rate,
+-        betas=(0.9, 0.999),
+-        weight_decay=args.weight_decay,
+-        eps=1e-8,
+-    )
++    if getattr(args, 'optim', 'adamw') == 'sgd':   # update proportional to the gradient (Adam would rescale tiny noisy grads to full lr steps)
++        optimizer = torch.optim.SGD(params_to_optimize, lr=args.learning_rate, momentum=0.0, weight_decay=0.0)
++    else:
++        optimizer = torch.optim.AdamW(
++            params_to_optimize,
++            lr=args.learning_rate,
++            betas=(0.9, 0.999),
++            weight_decay=args.weight_decay,
++            eps=1e-8,
++        )
+     init_steps = 0
+     main_print(f"optimizer: {optimizer}")
+     num_train_params = sum(p.numel() for p in params_to_optimize)
+@@ -639,7 +710,10 @@ def main(args):
+                                     start_max = args.start_max,
+                                     need_mask = True,
+                                     data_repeat = args.data_repeat)
+-    sampler = DistributedSampler(train_dataset, rank=rank, num_replicas=world_size, shuffle=True, seed=args.sampler_seed)
++    sampler = BalancedDatasetSampler(args.data_json_path, rank, world_size, args.max_train_steps, args.sampler_seed)
++    args.path2fps = {json.loads(l)["path"]: float(json.loads(l)["fps"]) for l in open(args.data_json_path)}
++    args.path2ds = {json.loads(l)["path"]: json.loads(l)["dataset"] for l in open(args.data_json_path)}
++    args.ds_thr = json.loads(args.hybrid_thresholds_json) if args.hybrid_thresholds_json else {}
+     train_dataloader = DataLoader(train_dataset,
+                                   sampler=sampler,
+                                   collate_fn=train_dataset.collate_fn,
+@@ -683,63 +757,34 @@ def main(args):
+ 
+     step_times = deque(maxlen=100)
+ 
+-    # train
+-    for epoch in range(args.train_epoch):
+-        if isinstance(sampler, DistributedSampler):
+-            sampler.set_epoch(epoch) # Crucial for distributed shuffling per epoch
+-
+-        for step in range(init_steps, args.max_train_steps):
+-            start_time = time.time()
+-
+-            # save weight
+-            if step % args.checkpointing_steps == 0 and step > 0:
+-
+-                # save model
+-                if args.use_lora:
+-                    save_checkpoint_lora(transformer, rank, ckpt_dir,step, epoch)
+-                else:
+-                    save_checkpoint(transformer, rank, ckpt_dir, step, epoch)
+-
+-                # clear
+-                if rank<=0:
+-                    clear_dir(ckpt_dir,args.checkpoints_total_limit)
+-
+-                dist.barrier()
+-
+-
+-            
+-            # train
+-            loss, grad_norm = train_one_step(
+-                args = args,
+-                device = device,
+-                pipe = pipe,
+-                transformer = transformer,
+-                reward_fn = reward_fn,
+-                modules_config = modules_config,
+-                optimizer = optimizer,
+-                lr_scheduler = lr_scheduler,
+-                loader = loader,
+-                max_grad_norm = args.max_grad_norm,
+-                step = step,
+-            )
+-
+-            # log
+-            step_time = time.time() - start_time
+-            step_times.append(step_time)
+-            avg_step_time = sum(step_times) / len(step_times)
+-    
+-            progress_bar.set_postfix(
+-                {
+-                    # "loss": f"{loss:.4f}",
+-                    "step_time": f"{step_time:.2f}s",
+-                    "grad_norm": grad_norm,
+-                }
+-            )
+-            progress_bar.update(1)
+-            # if rank <= 0:
+-            #     writer.add_scalar('Loss/train', loss, step)
+-
+-
++    # train (single pass of exactly max_train_steps optimizer updates; the official epoch loop restarts `step` at 0 every epoch)
++    ckpt_steps = sorted(set(int(x) for x in args.ckpt_steps.split(",")))
++    def _save(step_):
++        torch.cuda.synchronize(); t0_ = time.time()
++        save_checkpoint_lora(transformer, rank, ckpt_dir, step_, 0); dist.barrier()
++        return time.time() - t0_
++    t_ckpt = 0.0
++    for step in range(init_steps, args.max_train_steps):
++        if step in ckpt_steps: t_ckpt = _save(step)
++        start_time = time.time(); args.cur_step = step
++        torch.cuda.reset_peak_memory_stats()
++        loss, grad_norm = train_one_step(args = args, device = device, pipe = pipe, transformer = transformer, reward_fn = reward_fn,
++                                         modules_config = modules_config, optimizer = optimizer, lr_scheduler = lr_scheduler, loader = loader,
++                                         max_grad_norm = args.max_grad_norm, step = step)
++        step_time = time.time() - start_time
++        info = torch.tensor([step_time, args.T_gen, args.T_rew, args.T_train, torch.cuda.max_memory_allocated() / 2**20, torch.cuda.max_memory_reserved() / 2**20], device=device)
++        allinfo = [torch.zeros_like(info) for _ in range(world_size)]; dist.all_gather(allinfo, info)
++        obj = [None] * world_size; dist.all_gather_object(obj, dict(paths=args.cur_paths, **args.step_info))
++        if rank <= 0:
++            rec = dict(update=step + 1, server_time=time.strftime('%Y-%m-%d %H:%M:%S %Z'), grad_norm=grad_norm, lr=optimizer.param_groups[0]['lr'], ckpt_save_s_before=round(t_ckpt, 1),
++                       per_rank=[dict(rank=r, step_s=round(x[0].item(), 1), gen_s=round(x[1].item(), 1), reward_s=round(x[2].item(), 1), train_s=round(x[3].item(), 1),
++                                      peak_alloc_MiB=round(x[4].item()), peak_reserved_MiB=round(x[5].item()), **obj[r]) for r, x in enumerate(allinfo)])
++            with open(os.path.join(log_dir, "updates.jsonl"), "a") as f: f.write(json.dumps(rec) + "\n")
++        t_ckpt = 0.0
++        progress_bar.set_postfix({"step_time": f"{step_time:.2f}s", "grad_norm": grad_norm}); progress_bar.update(1)
++    if args.max_train_steps in ckpt_steps:
++        t = _save(args.max_train_steps)
++        if rank <= 0: open(os.path.join(log_dir, "final_ckpt_save_s.txt"), "w").write(str(t))
+ 
+     if get_sequence_parallel_state():
+         destroy_sequence_parallel_group()
+@@ -760,6 +805,18 @@ if __name__ == "__main__":
+     parser.add_argument("--ignore_static",action="store_true")
+     parser.add_argument("--sft_alpha", type=float, default=1.0)
+     parser.add_argument("--start_max", type=int, default=None)
++    parser.add_argument("--reward_version", type=int, default=1)
++    parser.add_argument("--ov_mu", type=float, default=0.0)
++    parser.add_argument("--area_nu", type=float, default=0.0)
++    parser.add_argument("--pos_w", type=float, default=0.002)
++    parser.add_argument("--optim", default="adamw")
++    parser.add_argument("--adv_std_floor", type=float, default=0.0)
++    parser.add_argument("--adv_min_std", type=float, default=0.0)
++    parser.add_argument("--sft_mask_alpha", type=float, default=0.0)
++    parser.add_argument("--hybrid_thresholds_json", type=str, default="")
++    parser.add_argument("--vel_lambda", type=float, default=0.0)
++    parser.add_argument("--text_encoder_bf16", action="store_true")
++    parser.add_argument("--ckpt_steps", type=str, default="0,1,5,10,20")
+     parser.add_argument("--data_repeat", type=int, default=1)
+ 
+     # dataset & dataloader
